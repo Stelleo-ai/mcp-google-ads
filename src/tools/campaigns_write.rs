@@ -41,6 +41,8 @@ pub struct DraftCampaignParams<'a> {
     pub bidding_strategy: &'a str,
     pub target_cpa: Option<f64>,
     pub target_roas: Option<f64>,
+    /// Target CPC in account currency, for TARGET_CPC (Demand Gen only).
+    pub target_cpc: Option<f64>,
     pub channel_type: &'a str,
     pub ad_group_name: &'a str,
     pub keywords: Vec<KeywordInput>,
@@ -70,12 +72,24 @@ impl DraftCampaignParams<'_> {
         BiddingValues {
             target_cpa: self.target_cpa,
             target_roas: self.target_roas,
+            target_cpc: self.target_cpc,
             cpc_bid_ceiling: self.cpc_bid_ceiling,
             impression_share_location: self.target_impression_share_location,
             impression_share_percent: self.target_impression_share_percent,
         }
     }
 }
+
+/// Bidding strategies a Demand Gen campaign accepts: no manual CPC, no target impression share.
+const DEMAND_GEN_STRATEGIES: &[&str] = &[
+    "MAXIMIZE_CONVERSIONS",
+    "MAXIMIZE_CONVERSION_VALUE",
+    "TARGET_CPA",
+    "TARGET_ROAS",
+    "TARGET_SPEND",
+    "MAXIMIZE_CLICKS",
+    "TARGET_CPC",
+];
 
 /// Draft a new campaign with budget, ad group, and optional keywords.
 ///
@@ -87,6 +101,54 @@ pub fn draft_campaign(params: &DraftCampaignParams) -> Result<serde_json::Value>
     check_budget_cap(params.daily_budget, &params.config.safety)?;
     check_blocked_operation("draft_campaign", &params.config.safety)?;
     validate_campaign_date_times(params.start_date_time, params.end_date_time)?;
+    if params.target_cpc.is_some() && params.channel_type != "DEMAND_GEN" {
+        return Err(crate::error::McpGoogleAdsError::Validation(format!(
+            "TARGET_CPC only exists on a DEMAND_GEN campaign, not {}",
+            params.channel_type
+        )));
+    }
+    if params.channel_type == "DEMAND_GEN"
+        && !DEMAND_GEN_STRATEGIES.contains(&params.bidding_strategy)
+    {
+        return Err(crate::error::McpGoogleAdsError::Validation(format!(
+            "{} is not available on a DEMAND_GEN campaign: use one of {}",
+            params.bidding_strategy,
+            DEMAND_GEN_STRATEGIES.join(", ")
+        )));
+    }
+    if params.channel_type == "DEMAND_GEN"
+        && ((params.bidding_strategy == "MAXIMIZE_CONVERSIONS" && params.target_cpa.is_some())
+            || (params.bidding_strategy == "MAXIMIZE_CONVERSION_VALUE"
+                && params.target_roas.is_some()))
+    {
+        // Google rejects MaximizeConversions.target_cpa_micros on Demand Gen
+        // (ContextError.OPERATION_NOT_PERMITTED_FOR_CONTEXT): the target is its own scheme.
+        return Err(crate::error::McpGoogleAdsError::Validation(
+            "on a DEMAND_GEN campaign, a target CPA is the TARGET_CPA strategy and a target ROAS \
+             the TARGET_ROAS strategy, not a target on MAXIMIZE_CONVERSIONS or MAXIMIZE_CONVERSION_VALUE"
+                .to_string(),
+        ));
+    }
+    if params.channel_type == "DEMAND_GEN" {
+        // Demand Gen targets locations and languages per ad group (upgraded
+        // targeting, Google's default), and its ad groups have no type: the
+        // default Search ad group would be rejected.
+        if !params.geo_target_ids.is_empty() || !params.language_ids.is_empty() {
+            return Err(crate::error::McpGoogleAdsError::Validation(
+                "a DEMAND_GEN campaign targets its locations and languages on each ad group: \
+                 pass no geo_target_ids nor language_ids, and add them with \
+                 add_ad_group_locations_and_languages"
+                    .to_string(),
+            ));
+        }
+        if params.with_ad_group {
+            return Err(crate::error::McpGoogleAdsError::Validation(
+                "a DEMAND_GEN campaign is created alone (with_ad_group=false): its ad groups \
+                 come from create_demand_gen_ad_group"
+                    .to_string(),
+            ));
+        }
+    }
     if params.network_settings.is_some() && params.channel_type != "SEARCH" {
         return Err(crate::error::McpGoogleAdsError::Validation(format!(
             "network_settings only apply to a SEARCH campaign, not {}",
@@ -136,6 +198,11 @@ pub fn draft_campaign(params: &DraftCampaignParams) -> Result<serde_json::Value>
         // running political ads must change this in the UI after creation.
         "containsEuPoliticalAdvertising": "DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING"
     });
+
+    if params.channel_type == "DEMAND_GEN" {
+        // Locations and languages on the ad groups. Immutable once created.
+        campaign_create["demandGenCampaignSettings"] = json!({"upgradedTargeting": true});
+    }
 
     if let Some(start) = params.start_date_time {
         campaign_create["startDateTime"] = json!(start);
@@ -251,6 +318,7 @@ pub fn draft_campaign(params: &DraftCampaignParams) -> Result<serde_json::Value>
         "bidding_strategy": params.bidding_strategy,
         "target_cpa": params.target_cpa,
         "target_roas": params.target_roas,
+        "target_cpc": params.target_cpc,
         "channel_type": params.channel_type,
         "ad_group_name": params.with_ad_group.then_some(params.ad_group_name),
         "keywords_count": params.keywords.len(),
@@ -299,6 +367,8 @@ pub struct UpdateCampaignParams<'a> {
     pub bidding_strategy: Option<&'a str>,
     pub target_cpa: Option<f64>,
     pub target_roas: Option<f64>,
+    /// Target CPC in account currency, for TARGET_CPC (Demand Gen only).
+    pub target_cpc: Option<f64>,
     pub daily_budget: Option<f64>,
     /// Full resource name of the campaign's budget
     /// (`customers/{cid}/campaignBudgets/{budgetId}`). Required when
@@ -325,6 +395,7 @@ impl UpdateCampaignParams<'_> {
         BiddingValues {
             target_cpa: self.target_cpa,
             target_roas: self.target_roas,
+            target_cpc: self.target_cpc,
             cpc_bid_ceiling: self.cpc_bid_ceiling,
             impression_share_location: self.target_impression_share_location,
             impression_share_percent: self.target_impression_share_percent,
@@ -396,6 +467,9 @@ pub fn update_campaign(params: &UpdateCampaignParams) -> Result<serde_json::Valu
         }
         if let Some(roas) = params.target_roas {
             changes.insert("target_roas".to_string(), json!(roas));
+        }
+        if let Some(cpc) = params.target_cpc {
+            changes.insert("target_cpc".to_string(), json!(cpc));
         }
         if let Some(ceiling) = params.cpc_bid_ceiling {
             changes.insert("cpc_bid_ceiling".to_string(), json!(ceiling));
@@ -731,6 +805,8 @@ pub struct BiddingValues {
     pub target_cpa: Option<f64>,
     /// Target ROAS as a ratio, for TARGET_ROAS (required) or MAXIMIZE_CONVERSION_VALUE (optional).
     pub target_roas: Option<f64>,
+    /// Target CPC, for TARGET_CPC (required; Demand Gen only).
+    pub target_cpc: Option<f64>,
     /// Maximum CPC bid, for TARGET_SPEND / MAXIMIZE_CLICKS or TARGET_IMPRESSION_SHARE (optional).
     pub cpc_bid_ceiling: Option<f64>,
     /// Page location, for TARGET_IMPRESSION_SHARE (required).
@@ -746,6 +822,7 @@ fn strategy_values(strategy: &str) -> Option<(&'static [&'static str], &'static 
         "MAXIMIZE_CONVERSION_VALUE" => (&[], &["target_roas"]),
         "TARGET_CPA" => (&["target_cpa"], &[]),
         "TARGET_ROAS" => (&["target_roas"], &[]),
+        "TARGET_CPC" => (&["target_cpc"], &[]),
         "TARGET_SPEND" | "MAXIMIZE_CLICKS" => (&[], &["cpc_bid_ceiling"]),
         "TARGET_IMPRESSION_SHARE" => (
             &[
@@ -767,13 +844,14 @@ pub fn check_bidding_values(strategy: &str, values: &BiddingValues) -> Result<()
     let (required, optional) = strategy_values(strategy).ok_or_else(|| {
         McpGoogleAdsError::Validation(format!(
             "Unknown bidding strategy '{strategy}': expected MAXIMIZE_CONVERSIONS, \
-             MAXIMIZE_CONVERSION_VALUE, TARGET_CPA, TARGET_ROAS, TARGET_SPEND (MAXIMIZE_CLICKS), \
-             TARGET_IMPRESSION_SHARE, MANUAL_CPC or PERCENT_CPC"
+             MAXIMIZE_CONVERSION_VALUE, TARGET_CPA, TARGET_ROAS, TARGET_CPC, TARGET_SPEND \
+             (MAXIMIZE_CLICKS), TARGET_IMPRESSION_SHARE, MANUAL_CPC or PERCENT_CPC"
         ))
     })?;
     let given = [
         ("target_cpa", values.target_cpa.is_some()),
         ("target_roas", values.target_roas.is_some()),
+        ("target_cpc", values.target_cpc.is_some()),
         ("cpc_bid_ceiling", values.cpc_bid_ceiling.is_some()),
         (
             "target_impression_share_location",
@@ -806,6 +884,7 @@ pub fn check_bidding_values(strategy: &str, values: &BiddingValues) -> Result<()
     for (name, amount) in [
         ("target_cpa", values.target_cpa),
         ("target_roas", values.target_roas),
+        ("target_cpc", values.target_cpc),
         ("cpc_bid_ceiling", values.cpc_bid_ceiling),
     ] {
         if matches!(amount, Some(v) if v <= 0.0) {
@@ -865,6 +944,12 @@ fn bidding_scheme(
                 scheme.insert("targetRoas".to_string(), json!(roas));
             }
             "targetRoas"
+        }
+        "TARGET_CPC" => {
+            if let Some(cpc) = micros(values.target_cpc) {
+                scheme.insert("targetCpcMicros".to_string(), json!(cpc));
+            }
+            "targetCpc"
         }
         "TARGET_SPEND" | "MAXIMIZE_CLICKS" => {
             if let Some(ceiling) = micros(values.cpc_bid_ceiling) {
@@ -959,6 +1044,7 @@ mod tests {
             bidding_strategy: "MAXIMIZE_CONVERSIONS",
             target_cpa: None,
             target_roas: None,
+            target_cpc: None,
             channel_type: "SEARCH",
             ad_group_name: "Test Ad Group",
             keywords: vec![],
@@ -992,6 +1078,7 @@ mod tests {
             bidding_strategy: "MAXIMIZE_CONVERSIONS",
             target_cpa: None,
             target_roas: None,
+            target_cpc: None,
             channel_type: "SEARCH",
             ad_group_name: "Test Ad Group",
             keywords: vec![],
@@ -1024,6 +1111,7 @@ mod tests {
             bidding_strategy: "MAXIMIZE_CONVERSIONS",
             target_cpa: Some(10.0),
             target_roas: None,
+            target_cpc: None,
             channel_type: "SEARCH",
             ad_group_name: "Test Ad Group",
             keywords: vec![KeywordInput {
@@ -1061,6 +1149,7 @@ mod tests {
             bidding_strategy: None,
             target_cpa: None,
             target_roas: None,
+            target_cpc: None,
             daily_budget: None,
             budget_resource_name: None,
             geo_target_ids: vec![],
@@ -1088,6 +1177,7 @@ mod tests {
             bidding_strategy: None,
             target_cpa: None,
             target_roas: None,
+            target_cpc: None,
             daily_budget: Some(25.0),
             budget_resource_name: Some("customers/1234567890/campaignBudgets/987654321"),
             geo_target_ids: vec![],
@@ -1135,6 +1225,7 @@ mod tests {
             bidding_strategy: None,
             target_cpa: None,
             target_roas: None,
+            target_cpc: None,
             daily_budget: Some(25.0),
             budget_resource_name: None,
             geo_target_ids: vec![],
@@ -1163,6 +1254,7 @@ mod tests {
             bidding_strategy: None,
             target_cpa: None,
             target_roas: None,
+            target_cpc: None,
             daily_budget: Some(20.0), // exceeds cap of 10.0
             budget_resource_name: Some("customers/1234567890/campaignBudgets/987654321"),
             geo_target_ids: vec![],
@@ -1190,6 +1282,7 @@ mod tests {
             bidding_strategy: "MAXIMIZE_CONVERSIONS",
             target_cpa: None,
             target_roas: None,
+            target_cpc: None,
             channel_type: "SEARCH",
             ad_group_name: "AG1",
             keywords: vec![],
@@ -1220,6 +1313,7 @@ mod tests {
             bidding_strategy: "MAXIMIZE_CONVERSIONS",
             target_cpa: None,
             target_roas: None,
+            target_cpc: None,
             channel_type: "SEARCH",
             ad_group_name: "AG1",
             keywords: vec![],
@@ -1251,6 +1345,7 @@ mod tests {
             bidding_strategy: "MAXIMIZE_CONVERSIONS",
             target_cpa: None,
             target_roas: None,
+            target_cpc: None,
             channel_type,
             ad_group_name: "AG",
             keywords: vec![],
@@ -1593,6 +1688,7 @@ mod tests {
             bidding_strategy: "MAXIMIZE_CONVERSIONS",
             target_cpa: None,
             target_roas: None,
+            target_cpc: None,
             channel_type: "SEARCH",
             ad_group_name: "AG",
             keywords: vec![
@@ -1653,6 +1749,7 @@ mod tests {
             bidding_strategy: "MAXIMIZE_CONVERSIONS",
             target_cpa: None,
             target_roas: None,
+            target_cpc: None,
             channel_type: "SEARCH",
             ad_group_name: "AG",
             keywords: vec![KeywordInput {

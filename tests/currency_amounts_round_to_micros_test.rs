@@ -41,6 +41,7 @@ async fn budget_and_target_cpa_reach_google_as_exact_micros() {
         bidding_strategy: "MAXIMIZE_CONVERSIONS",
         target_cpa: Some(12.29),
         target_roas: None,
+        target_cpc: None,
         channel_type: "SEARCH",
         ad_group_name: "AG1",
         keywords: vec![],

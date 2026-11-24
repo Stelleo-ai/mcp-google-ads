@@ -15,6 +15,7 @@ fn p<'a>(config: &'a Config, status: Option<AdStatus>) -> DraftCampaignParams<'a
         bidding_strategy: "MAXIMIZE_CONVERSIONS",
         target_cpa: None,
         target_roas: None,
+        target_cpc: None,
         channel_type: "SEARCH",
         ad_group_name: "AG1",
         keywords: vec![],

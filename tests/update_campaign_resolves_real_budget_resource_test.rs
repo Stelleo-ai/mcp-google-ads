@@ -42,6 +42,7 @@ async fn budget_update_targets_resolved_budget_resource_not_campaign_id() {
         bidding_strategy: None,
         target_cpa: None,
         target_roas: None,
+        target_cpc: None,
         daily_budget: Some(50.0),
         budget_resource_name: Some(&resolved),
         geo_target_ids: vec![],

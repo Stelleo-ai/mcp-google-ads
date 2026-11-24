@@ -5,6 +5,33 @@ All notable changes to `mcp-google-ads` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Demand Gen campaigns (#22193). `draft_campaign` with `channel_type: "DEMAND_GEN"`
+  creates the campaign alone (`with_ad_group: false`), without networks nor
+  campaign-level locations and languages, and with upgraded targeting
+  (`demandGenCampaignSettings.upgradedTargeting: true`, immutable): its ad groups
+  carry their locations and languages. New tools: `create_demand_gen_ad_group`
+  (no ad group type, `demandGenAdGroupSettings.channelControls` as a channel
+  strategy or a selection of channels, optimized targeting, created audience
+  grouped: `audienceSetting.useAudienceGrouped`, immutable),
+  `update_demand_gen_ad_group` (every selected channel sent, as Google does not
+  update a selection partially) and `add_ad_group_locations_and_languages`
+  (`AdGroupCriterion.location`, targeted or excluded, and `.language`). An
+  existing Demand Gen campaign without upgraded targeting keeps its locations and
+  languages at the campaign level, edited with the campaign tools as for Search.
+- `TARGET_CPC` bidding strategy (`targetCpc.targetCpcMicros`, `target_cpc` in
+  account currency) on `draft_campaign` and `update_campaign`; `draft_campaign`
+  refuses it on a campaign other than `DEMAND_GEN`, and refuses on `DEMAND_GEN`
+  manual CPC, target impression share and a target on a maximize strategy (a
+  target CPA or ROAS is its own strategy there). `channel_type` is case-insensitive.
+- `add_ad_group_locations_and_languages` refuses an ID listed twice.
+- `add_ad_group_audiences` takes `kind: "AUDIENCE"`, an `Audience` resource of the
+  account (`AdGroupCriterion.audience`), what a Demand Gen ad group targets. It is
+  refused as an exclusion, which Google does not accept.
+
 ## [0.13.1] - 2026-10-23
 
 ### Fixed

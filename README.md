@@ -241,6 +241,9 @@ All write tools return a preview. Call `confirm_and_apply` with `dry_run=false` 
 | `update_responsive_search_ad` | Edit an existing RSA in place — headlines, descriptions, final URL, display paths. Only the fields provided are written; preserves the ad's ID and asset performance history, unlike remove + re-create. |
 | `create_ad_group` | Create ad group in existing campaign. Defaults to PAUSED; pass `status: "ENABLED"` to opt out. |
 | `update_ad_group` | Modify ad group name or CPC bid |
+| `create_demand_gen_ad_group` | Create a Demand Gen ad group (no type) with its channel controls: a channel strategy or selected channels (YouTube in-stream, in-feed, Shorts, Discover, Gmail, Display, Maps). Defaults to PAUSED. |
+| `update_demand_gen_ad_group` | Modify a Demand Gen ad group's name, channel controls or optimized targeting |
+| `add_ad_group_locations_and_languages` | Target or exclude locations and target languages on a Demand Gen ad group (upgraded targeting: never at the campaign level) |
 | `draft_keywords` | Add keywords with match types and optional per-keyword `final_url` (landing page override) |
 | `remove_keywords` | Remove keywords from ad group (destructive) |
 | `update_keyword_final_url` | Change an existing keyword's landing page in place (preserves quality score history, unlike remove + re-create) |

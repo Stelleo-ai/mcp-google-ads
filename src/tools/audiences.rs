@@ -86,9 +86,10 @@ pub fn add_audience_targeting(
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AdGroupAudienceInput {
-    /// USER_LIST, USER_INTEREST (affinity or in-market segment), CUSTOM_AUDIENCE or COMBINED_AUDIENCE.
+    /// USER_LIST, USER_INTEREST (affinity or in-market segment), CUSTOM_AUDIENCE, COMBINED_AUDIENCE,
+    /// or AUDIENCE (an audience of the account, for a Demand Gen ad group; targeted only).
     pub kind: AudienceKind,
-    /// The numeric ID of the user list, user interest, custom audience or combined audience.
+    /// The numeric ID of the user list, user interest, custom audience, combined audience or audience.
     pub id: String,
     /// true excludes the audience from the ad group. Defaults to false.
     #[serde(default)]
@@ -138,6 +139,13 @@ pub fn add_ad_group_audiences(
         if audience.id.is_empty() || !audience.id.chars().all(|c| c.is_ascii_digit()) {
             return Err(McpGoogleAdsError::Validation(format!(
                 "Audience id must be numeric, got '{}'",
+                audience.id
+            )));
+        }
+        if audience.negative && audience.kind == AudienceKind::Audience {
+            return Err(McpGoogleAdsError::Validation(format!(
+                "Audience {} cannot be excluded: Google only targets an AUDIENCE criterion; \
+                 its exclusions are part of the Audience itself",
                 audience.id
             )));
         }

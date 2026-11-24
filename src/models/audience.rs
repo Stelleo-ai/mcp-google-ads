@@ -2,7 +2,8 @@
 //!
 //! Each maps to one Google Ads API criterion info message and the resource it
 //! references: a user list, an affinity or in-market segment (user interest), a
-//! custom segment, or a combined segment.
+//! custom segment, a combined segment, or an audience of the account (the
+//! `Audience` resource a Demand Gen ad group targets).
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,9 @@ pub enum AudienceKind {
     CustomAudience,
     /// A combined segment of the account: `combinedAudiences/{id}`.
     CombinedAudience,
+    /// An audience of the account (`Audience` resource), targeted by a Demand Gen
+    /// ad group: `audiences/{id}`. Google only accepts it targeted, never excluded.
+    Audience,
 }
 
 impl AudienceKind {
@@ -31,6 +35,7 @@ impl AudienceKind {
             AudienceKind::CombinedAudience => {
                 ("combinedAudience", "combinedAudience", "combinedAudiences")
             }
+            AudienceKind::Audience => ("audience", "audience", "audiences"),
         }
     }
 
@@ -41,6 +46,7 @@ impl AudienceKind {
             AudienceKind::UserInterest => "USER_INTEREST",
             AudienceKind::CustomAudience => "CUSTOM_AUDIENCE",
             AudienceKind::CombinedAudience => "COMBINED_AUDIENCE",
+            AudienceKind::Audience => "AUDIENCE",
         }
     }
 }

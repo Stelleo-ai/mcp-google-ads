@@ -97,13 +97,17 @@ pub struct DraftCampaignToolParams {
     /// Daily budget in dollars (e.g. 50.0).
     pub daily_budget: f64,
     /// Bidding strategy: MAXIMIZE_CONVERSIONS, MAXIMIZE_CONVERSION_VALUE, TARGET_CPA, TARGET_ROAS,
-    /// TARGET_SPEND (Maximize clicks), TARGET_IMPRESSION_SHARE or MANUAL_CPC. Each takes only its own values.
+    /// TARGET_SPEND (Maximize clicks), TARGET_IMPRESSION_SHARE, MANUAL_CPC, or TARGET_CPC (DEMAND_GEN only).
+    /// Each takes only its own values.
     pub bidding_strategy: String,
     /// Target CPA in dollars, if using TARGET_CPA or MAXIMIZE_CONVERSIONS.
     pub target_cpa: Option<f64>,
     /// Target ROAS, if using TARGET_ROAS or MAXIMIZE_CONVERSION_VALUE.
     pub target_roas: Option<f64>,
-    /// Channel type (default "SEARCH").
+    /// Target CPC in account currency, required for TARGET_CPC (DEMAND_GEN only).
+    pub target_cpc: Option<f64>,
+    /// Channel type: SEARCH (default) or DEMAND_GEN. A DEMAND_GEN campaign is created alone
+    /// (with_ad_group=false), without geo_target_ids nor language_ids: its ad groups carry them.
     pub channel_type: Option<String>,
     /// Name for the default ad group.
     pub ad_group_name: Option<String>,
@@ -164,6 +168,8 @@ pub struct UpdateCampaignToolParams {
     pub target_cpa: Option<f64>,
     /// Target ROAS.
     pub target_roas: Option<f64>,
+    /// Target CPC in account currency, for TARGET_CPC (Demand Gen campaigns only).
+    pub target_cpc: Option<f64>,
     /// New daily budget in dollars.
     pub daily_budget: Option<f64>,
     /// Geographic target IDs to add.
@@ -590,6 +596,59 @@ pub struct ConfirmApplyParams {
     /// so you can retry with this flag. Only keywords can be exempted —
     /// responsive search ads cannot.
     pub exempt_policy_violations: Option<bool>,
+}
+
+/// Parameters for creating a Demand Gen ad group.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateDemandGenAdGroupToolParams {
+    /// Customer ID (e.g. 123-456-7890). Defaults to configured customer_id.
+    pub customer_id: Option<String>,
+    /// The Demand Gen campaign ID to create the ad group in.
+    pub campaign_id: String,
+    /// Name for the new ad group.
+    pub ad_group_name: String,
+    /// Where the ad group serves: channel_strategy, or selected_channels (at least one true).
+    pub channel_controls: tools::demand_gen_write::DemandGenChannelControlsInput,
+    /// Optimized targeting: Google may reach people beyond the ad group's audiences.
+    pub optimized_targeting_enabled: Option<bool>,
+    /// Lifecycle status. Defaults to `PAUSED`.
+    pub status: Option<models::AdStatus>,
+}
+
+/// Parameters for updating a Demand Gen ad group.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateDemandGenAdGroupToolParams {
+    /// Customer ID (e.g. 123-456-7890). Defaults to configured customer_id.
+    pub customer_id: Option<String>,
+    /// The Demand Gen ad group ID to update.
+    pub ad_group_id: String,
+    /// New name.
+    pub name: Option<String>,
+    /// New channel controls: channel_strategy, or selected_channels (every channel sent, at least one true).
+    pub channel_controls: Option<tools::demand_gen_write::DemandGenChannelControlsInput>,
+    /// Optimized targeting on or off.
+    pub optimized_targeting_enabled: Option<bool>,
+}
+
+/// Parameters for the locations and languages of a Demand Gen ad group.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddAdGroupLocationsAndLanguagesToolParams {
+    /// Customer ID (e.g. 123-456-7890). Defaults to configured customer_id.
+    pub customer_id: Option<String>,
+    /// The Demand Gen ad group ID.
+    pub ad_group_id: String,
+    /// Geo target constant IDs to target.
+    #[serde(default)]
+    pub geo_target_ids: Vec<String>,
+    /// Geo target constant IDs to exclude.
+    #[serde(default)]
+    pub excluded_geo_target_ids: Vec<String>,
+    /// Language constant IDs to target.
+    #[serde(default)]
+    pub language_ids: Vec<String>,
 }
 
 /// Parameters for creating a new ad group.
@@ -1167,6 +1226,79 @@ impl GoogleAdsMcp {
     }
 
     #[tool(
+        description = "Draft a Demand Gen ad group in an existing DEMAND_GEN campaign, with its channel controls: channel_strategy ALL_CHANNELS or ALL_OWNED_AND_OPERATED_CHANNELS (no Display Network), or selected_channels (youtube_in_stream, youtube_in_feed, youtube_shorts, discover, gmail, display, maps; at least one true). The ad group has no type. Its locations and languages come from add_ad_group_locations_and_languages, its audiences from add_ad_group_audiences. Defaults to PAUSED. Returns a preview — call confirm_and_apply to execute."
+    )]
+    async fn create_demand_gen_ad_group(
+        &self,
+        Parameters(params): Parameters<CreateDemandGenAdGroupToolParams>,
+    ) -> String {
+        if let Some(err) = self.check_write_allowed() {
+            return err;
+        }
+        let cid = self.resolve_customer_id(params.customer_id.as_deref());
+        match tools::demand_gen_write::create_demand_gen_ad_group(
+            &self.config,
+            &cid,
+            &params.campaign_id,
+            &params.ad_group_name,
+            params.channel_controls,
+            params.optimized_targeting_enabled,
+            params.status,
+        ) {
+            Ok(preview) => preview.to_string(),
+            Err(e) => e.to_json().to_string(),
+        }
+    }
+
+    #[tool(
+        description = "Draft updating a Demand Gen ad group: name, channel controls (channel_strategy, or selected_channels with every channel given), optimized targeting. Returns a preview — call confirm_and_apply to execute."
+    )]
+    async fn update_demand_gen_ad_group(
+        &self,
+        Parameters(params): Parameters<UpdateDemandGenAdGroupToolParams>,
+    ) -> String {
+        if let Some(err) = self.check_write_allowed() {
+            return err;
+        }
+        let cid = self.resolve_customer_id(params.customer_id.as_deref());
+        match tools::demand_gen_write::update_demand_gen_ad_group(
+            &self.config,
+            &cid,
+            &params.ad_group_id,
+            params.name.as_deref(),
+            params.channel_controls,
+            params.optimized_targeting_enabled,
+        ) {
+            Ok(preview) => preview.to_string(),
+            Err(e) => e.to_json().to_string(),
+        }
+    }
+
+    #[tool(
+        description = "Draft the locations (targeted or excluded) and languages of a Demand Gen ad group: a DEMAND_GEN campaign with upgraded targeting (campaign.demand_gen_campaign_settings.upgraded_targeting, Google's default and the only setting draft_campaign creates) targets them per ad group, never at the campaign level; an existing campaign without it keeps them at the campaign level (update_campaign, exclude_geo_target, remove_geo_target, remove_language_target). IDs are geo target constant and language constant IDs. Remove one with remove_keywords and its criterion ID. Returns a preview — call confirm_and_apply to execute."
+    )]
+    async fn add_ad_group_locations_and_languages(
+        &self,
+        Parameters(params): Parameters<AddAdGroupLocationsAndLanguagesToolParams>,
+    ) -> String {
+        if let Some(err) = self.check_write_allowed() {
+            return err;
+        }
+        let cid = self.resolve_customer_id(params.customer_id.as_deref());
+        match tools::demand_gen_write::add_ad_group_locations_and_languages(
+            &self.config,
+            &cid,
+            &params.ad_group_id,
+            &params.geo_target_ids,
+            &params.excluded_geo_target_ids,
+            &params.language_ids,
+        ) {
+            Ok(preview) => preview.to_string(),
+            Err(e) => e.to_json().to_string(),
+        }
+    }
+
+    #[tool(
         description = "Draft ad group updates (name, CPC bid, ad rotation mode). ad_rotation_mode=ROTATE_FOREVER is 'Rotate indefinitely' in the UI. Returns a preview — call confirm_and_apply to execute."
     )]
     async fn update_ad_group(
@@ -1210,7 +1342,12 @@ impl GoogleAdsMcp {
         }
         let cid = self.resolve_customer_id(params.customer_id.as_deref());
         let config = self.config.clone();
-        let channel_type = params.channel_type.as_deref().unwrap_or("SEARCH");
+        // Upper-cased so that "demand_gen" gets the Demand Gen checks too.
+        let channel_type = params
+            .channel_type
+            .as_deref()
+            .unwrap_or("SEARCH")
+            .to_ascii_uppercase();
         let ad_group_name = params
             .ad_group_name
             .as_deref()
@@ -1226,7 +1363,8 @@ impl GoogleAdsMcp {
             bidding_strategy: &params.bidding_strategy,
             target_cpa: params.target_cpa,
             target_roas: params.target_roas,
-            channel_type,
+            target_cpc: params.target_cpc,
+            channel_type: &channel_type,
             ad_group_name,
             keywords,
             geo_target_ids: params.geo_target_ids,
@@ -1288,6 +1426,7 @@ impl GoogleAdsMcp {
                 bidding_strategy: params.bidding_strategy.as_deref(),
                 target_cpa: params.target_cpa,
                 target_roas: params.target_roas,
+                target_cpc: params.target_cpc,
                 daily_budget: params.daily_budget,
                 budget_resource_name: budget_resource_name.as_deref(),
                 geo_target_ids: params.geo_target_ids.unwrap_or_default(),
@@ -1764,7 +1903,7 @@ impl GoogleAdsMcp {
     }
 
     #[tool(
-        description = "Add audiences to an ad group, each targeted or excluded (negative): USER_LIST (remarketing, customer list), USER_INTEREST (affinity or in-market segment), CUSTOM_AUDIENCE or COMBINED_AUDIENCE, by numeric ID. targeting_mode sets how the ad group's targeted audiences apply: TARGETING restricts delivery to them, OBSERVATION only observes them. Remove an audience with remove_keywords and its criterion ID. Returns a preview — call confirm_and_apply to execute."
+        description = "Add audiences to an ad group, each targeted or excluded (negative): USER_LIST (remarketing, customer list), USER_INTEREST (affinity or in-market segment), CUSTOM_AUDIENCE, COMBINED_AUDIENCE, or AUDIENCE (an audience of the account, targeted only: the one audience a Demand Gen ad group targets, Google rejecting lists and segments on it), by numeric ID. targeting_mode (Search ad groups only) sets how the ad group's targeted audiences apply: TARGETING restricts delivery to them, OBSERVATION only observes them. Remove an audience with remove_keywords and its criterion ID. Returns a preview — call confirm_and_apply to execute."
     )]
     async fn add_ad_group_audiences(
         &self,
