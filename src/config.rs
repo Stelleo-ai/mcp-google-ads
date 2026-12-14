@@ -72,10 +72,70 @@ fn env_allowed_hosts(key: &str) -> Option<Vec<String>> {
     Some(raw.split(',').map(|s| s.trim().to_string()).collect())
 }
 
+/// An OAuth2 access token for the Google Ads API.
+///
+/// Its `Debug` output is redacted, so a token never reaches a log through a
+/// `{:?}` of the config.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccessToken(String);
+
+impl AccessToken {
+    pub fn new(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AccessToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccessToken(<redacted>)")
+    }
+}
+
+/// Google Ads identity supplied by the caller of one request (on the `Http`
+/// transport, the `X-Google-Ads-Access-Token` and
+/// `X-Google-Ads-Login-Customer-Id` headers), in place of the configured one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoogleAdsAuthOverride {
+    pub access_token: AccessToken,
+    /// Manager account the call goes through. `None` sends no
+    /// `login-customer-id` at all: the configured one belongs to the server's
+    /// credentials, not to the caller's token, so it is never reused.
+    pub login_customer_id: Option<String>,
+}
+
+/// Who, in the calling agent (ADK), is behind one request: the
+/// `X-Adk-User-Id` and `X-Adk-Session-Id` headers. Written to the audit log
+/// with each mutation; required, with the caller's access token, by every
+/// write tool called over HTTP.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdkContext {
+    pub user_id: Option<String>,
+    pub session_id: Option<String>,
+}
+
+/// The caller of one request, as far as the server knows it. Empty
+/// (`Default`) on stdio and outside a tool call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallerContext {
+    /// Set for a request that came over HTTP: its write tools then refuse to
+    /// run without the caller's access token and ADK user and session IDs,
+    /// never falling back on the server's own credentials.
+    pub identity_required_for_writes: bool,
+    pub adk: AdkContext,
+}
+
 #[derive(Debug, Clone)]
 pub struct GoogleConfig {
     pub credentials_path: PathBuf,
     pub token_path: PathBuf,
+    /// Access token sent as is, instead of one obtained from
+    /// `credentials_path`. Never read from the environment: it is set for one
+    /// request by [`Config::with_auth_override`].
+    pub access_token: Option<AccessToken>,
 }
 
 impl Default for GoogleConfig {
@@ -83,6 +143,7 @@ impl Default for GoogleConfig {
         Self {
             credentials_path: expand_tilde("~/.mcp-google-ads/credentials.json"),
             token_path: expand_tilde("~/.mcp-google-ads/token.json"),
+            access_token: None,
         }
     }
 }
@@ -161,9 +222,22 @@ pub struct Config {
     /// leaves the transport unauthenticated — anyone who can reach the port
     /// and pass the `Host` allowlist can call every tool.
     pub api_key: Option<String>,
+    /// The caller of the current request. Never read from the environment:
+    /// set for one tool call by `GoogleAdsMcp::call_tool`.
+    pub caller: CallerContext,
 }
 
 impl Config {
+    /// This config with the Google Ads identity of one request in place of
+    /// the configured one: the caller's access token, and its login customer
+    /// ID or none (the configured one is dropped, never kept).
+    pub fn with_auth_override(&self, auth: &GoogleAdsAuthOverride) -> Config {
+        let mut config = self.clone();
+        config.google.access_token = Some(auth.access_token.clone());
+        config.ads.login_customer_id = auth.login_customer_id.clone();
+        config
+    }
+
     /// Load configuration entirely from environment variables.
     ///
     /// | Env var | Default |
@@ -195,6 +269,7 @@ impl Config {
                     "~/.mcp-google-ads/credentials.json",
                 ),
                 token_path: env_path_or("GOOGLE_ADS_TOKEN_PATH", "~/.mcp-google-ads/token.json"),
+                access_token: None,
             },
             ads: AdsConfig {
                 developer_token: env_or("GOOGLE_ADS_DEVELOPER_TOKEN", ""),
@@ -215,6 +290,7 @@ impl Config {
             api_key: std::env::var("GOOGLE_ADS_MCP_API_KEY")
                 .ok()
                 .filter(|v| !v.is_empty()),
+            caller: CallerContext::default(),
         })
     }
 }
@@ -508,5 +584,48 @@ mod tests {
             ])
         );
         std::env::remove_var("__MCP_TEST_ALLOWED_HOSTS__");
+    }
+
+    #[test]
+    fn test_access_token_is_never_read_from_env() {
+        let _env = env_guard();
+
+        let config = Config::load().unwrap();
+        assert!(config.google.access_token.is_none());
+    }
+
+    #[test]
+    fn test_access_token_debug_is_redacted() {
+        let token = AccessToken::new("ya29.secret");
+        assert!(!format!("{token:?}").contains("ya29.secret"));
+    }
+
+    #[test]
+    fn test_auth_override_replaces_token_and_login_customer_id() {
+        let mut base = Config::default();
+        base.ads.login_customer_id = Some("1112223333".to_string());
+
+        let config = base.with_auth_override(&GoogleAdsAuthOverride {
+            access_token: AccessToken::new("caller-token"),
+            login_customer_id: Some("4445556666".to_string()),
+        });
+        assert_eq!(
+            config.google.access_token,
+            Some(AccessToken::new("caller-token"))
+        );
+        assert_eq!(config.ads.login_customer_id, Some("4445556666".to_string()));
+    }
+
+    #[test]
+    fn test_auth_override_without_login_customer_id_drops_the_configured_one() {
+        let mut base = Config::default();
+        base.ads.login_customer_id = Some("1112223333".to_string());
+
+        let config = base.with_auth_override(&GoogleAdsAuthOverride {
+            access_token: AccessToken::new("caller-token"),
+            login_customer_id: None,
+        });
+        assert_eq!(config.ads.login_customer_id, None);
+        assert_eq!(base.ads.login_customer_id, Some("1112223333".to_string()));
     }
 }

@@ -271,14 +271,35 @@ impl GoogleAdsClient {
         id.replace('-', "")
     }
 
+    /// The customer ID a call is scoped to, normalized. Empty or blank (a tool
+    /// called without `customer_id` while `GOOGLE_ADS_CUSTOMER_ID` is not
+    /// configured) is a validation error naming the missing parameter, before
+    /// any call to `customers//…` that Google would reject without saying why.
+    fn required_customer_id(id: &str) -> Result<String> {
+        let normalized = Self::normalize_customer_id(id.trim());
+        if normalized.is_empty() {
+            return Err(McpGoogleAdsError::Validation(
+                "customer_id is required: pass the Google Ads account ID (e.g. 123-456-7890)"
+                    .to_string(),
+            ));
+        }
+        Ok(normalized)
+    }
+
     /// Build common headers for Google Ads API requests, without the
     /// `login-customer-id` header.
+    ///
+    /// The bearer token is the request's own access token when one was given
+    /// (`config.google.access_token`, set from the `X-Google-Ads-Access-Token`
+    /// header), sent as is. Otherwise it comes from the credentials file.
     ///
     /// When the base URL points anywhere other than the real Google Ads host
     /// (e.g. a `wiremock` server) and no credentials file exists, this falls
     /// back to a static dummy bearer token so tests don't need an OAuth2 flow.
     async fn build_base_headers(&self) -> Result<reqwest::header::HeaderMap> {
-        let token = if self.is_test_base_url() && !self.config.google.credentials_path.exists() {
+        let token = if let Some(ref token) = self.config.google.access_token {
+            token.as_str().to_string()
+        } else if self.is_test_base_url() && !self.config.google.credentials_path.exists() {
             "test-access-token".to_string()
         } else {
             auth::get_access_token(&self.config).await?
@@ -334,10 +355,30 @@ impl GoogleAdsClient {
             .starts_with("https://googleads.googleapis.com")
     }
 
+    /// The error for a failed Google Ads call.
+    ///
+    /// A 401 means Google rejected the bearer token. When that token is the
+    /// caller's (`X-Google-Ads-Access-Token`), it stays a Google Ads error,
+    /// classified `AUTHENTICATION` so the caller can have the user reconnect.
+    /// When it is the server's own, freshly obtained from its credentials
+    /// file, the fault is the server's setup: it becomes an `Auth` error,
+    /// classified `SERVER`, so a caller is never asked to reconnect for it.
+    fn google_ads_error(&self, status: reqwest::StatusCode, body: &str) -> McpGoogleAdsError {
+        let error = parse_google_ads_error(status, body);
+        if self.config.google.access_token.is_none()
+            && error.error_type() == Some(crate::error::ErrorType::Authentication)
+        {
+            return McpGoogleAdsError::Auth(format!(
+                "Google rejected the server's own credentials: {error}"
+            ));
+        }
+        error
+    }
+
     /// Execute a GAQL query via the Google Ads search endpoint.
     /// Handles pagination automatically.
     pub async fn search(&self, customer_id: &str, query: &str) -> Result<Vec<serde_json::Value>> {
-        let normalized_id = Self::normalize_customer_id(customer_id);
+        let normalized_id = Self::required_customer_id(customer_id)?;
         let url = format!(
             "{}/customers/{}/googleAds:search",
             self.base_url, normalized_id
@@ -376,7 +417,7 @@ impl GoogleAdsClient {
             if !response.status().is_success() {
                 let status = response.status();
                 let error_body = response.text().await.unwrap_or_default();
-                return Err(parse_google_ads_error(status, &error_body));
+                return Err(self.google_ads_error(status, &error_body));
             }
 
             let response_json: serde_json::Value = response.json().await?;
@@ -415,7 +456,7 @@ impl GoogleAdsClient {
         if !response.status().is_success() {
             let status = response.status();
             let error_body = response.text().await.unwrap_or_default();
-            return Err(parse_google_ads_error(status, &error_body));
+            return Err(self.google_ads_error(status, &error_body));
         }
 
         let parsed: ListAccessibleCustomersResponse = response.json().await?;
@@ -429,7 +470,7 @@ impl GoogleAdsClient {
         seed_keywords: Vec<String>,
         page_size: Option<u32>,
     ) -> Result<Vec<serde_json::Value>> {
-        let normalized_id = Self::normalize_customer_id(customer_id);
+        let normalized_id = Self::required_customer_id(customer_id)?;
         let url = format!(
             "{}/customers/{}:generateKeywordIdeas",
             self.base_url, normalized_id
@@ -456,7 +497,7 @@ impl GoogleAdsClient {
         if !response.status().is_success() {
             let status = response.status();
             let error_body = response.text().await.unwrap_or_default();
-            return Err(parse_google_ads_error(status, &error_body));
+            return Err(self.google_ads_error(status, &error_body));
         }
 
         let response_json: serde_json::Value = response.json().await?;
@@ -532,7 +573,7 @@ impl GoogleAdsClient {
     ) -> Result<MutateResponse> {
         Self::validate_mutate_operations(&operations).map_err(McpGoogleAdsError::Validation)?;
 
-        let normalized_id = Self::normalize_customer_id(customer_id);
+        let normalized_id = Self::required_customer_id(customer_id)?;
         let url = format!(
             "{}/customers/{}/googleAds:mutate",
             self.base_url, normalized_id
@@ -565,7 +606,7 @@ impl GoogleAdsClient {
         if !response.status().is_success() {
             let status = response.status();
             let error_body = response.text().await.unwrap_or_default();
-            return Err(parse_google_ads_error(status, &error_body));
+            return Err(self.google_ads_error(status, &error_body));
         }
 
         let mutate_response: MutateResponse = response.json().await?;
@@ -586,7 +627,7 @@ impl GoogleAdsClient {
             validate_apply_parameters(parameters)?;
         }
 
-        let normalized_id = Self::normalize_customer_id(customer_id);
+        let normalized_id = Self::required_customer_id(customer_id)?;
         let url = format!(
             "{}/customers/{}/recommendations:apply",
             self.base_url, normalized_id
@@ -628,7 +669,7 @@ impl GoogleAdsClient {
         if !response.status().is_success() {
             let status = response.status();
             let error_body = response.text().await.unwrap_or_default();
-            return Err(parse_google_ads_error(status, &error_body));
+            return Err(self.google_ads_error(status, &error_body));
         }
 
         let parsed: ApplyRecommendationResponse = response.json().await?;
@@ -641,7 +682,7 @@ impl GoogleAdsClient {
         customer_id: &str,
         resource_names: Vec<String>,
     ) -> Result<DismissRecommendationResponse> {
-        let normalized_id = Self::normalize_customer_id(customer_id);
+        let normalized_id = Self::required_customer_id(customer_id)?;
         let url = format!(
             "{}/customers/{}/recommendations:dismiss",
             self.base_url, normalized_id
@@ -668,7 +709,7 @@ impl GoogleAdsClient {
         if !response.status().is_success() {
             let status = response.status();
             let error_body = response.text().await.unwrap_or_default();
-            return Err(parse_google_ads_error(status, &error_body));
+            return Err(self.google_ads_error(status, &error_body));
         }
 
         let parsed: DismissRecommendationResponse = response.json().await?;
@@ -722,6 +763,21 @@ fn parse_google_ads_error(status: reqwest::StatusCode, body: &str) -> McpGoogleA
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_required_customer_id() {
+        assert_eq!(
+            GoogleAdsClient::required_customer_id("123-456-7890").unwrap(),
+            "1234567890"
+        );
+        for id in ["", "  "] {
+            let err = GoogleAdsClient::required_customer_id(id).unwrap_err();
+            assert!(
+                err.to_string().contains("customer_id is required"),
+                "{id:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_normalize_customer_id() {

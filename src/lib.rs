@@ -910,13 +910,25 @@ impl GoogleAdsMcp {
                 "configured"
             }
         ));
+        if self.config.google.access_token.is_some() {
+            status.push("Access token: from the X-Google-Ads-Access-Token header".to_string());
+        } else {
+            status.push(format!(
+                "Credentials file: {}",
+                if self.config.google.credentials_path.exists() {
+                    "found"
+                } else {
+                    "not found"
+                }
+            ));
+        }
         status.push(format!(
-            "Credentials file: {}",
-            if self.config.google.credentials_path.exists() {
-                "found"
-            } else {
-                "not found"
-            }
+            "Login customer ID: {}",
+            self.config
+                .ads
+                .login_customer_id
+                .as_deref()
+                .unwrap_or("none")
         ));
         status.push(format!(
             "Safety - dry run required: {}",
@@ -2030,7 +2042,7 @@ impl GoogleAdsMcp {
             .await
         {
             Ok(id) => id,
-            Err(e) => return serde_json::json!({"error": e}).to_string(),
+            Err(e) => return error_response(&e).to_string(),
         };
         let config = self.config.clone();
 
@@ -2052,7 +2064,7 @@ impl GoogleAdsMcp {
             .await
         {
             Ok(id) => id,
-            Err(e) => return serde_json::json!({"error": e}).to_string(),
+            Err(e) => return error_response(&e).to_string(),
         };
         let config = self.config.clone();
 
@@ -2076,7 +2088,7 @@ impl GoogleAdsMcp {
             .await
         {
             Ok(id) => id,
-            Err(e) => return serde_json::json!({"error": e}).to_string(),
+            Err(e) => return error_response(&e).to_string(),
         };
         let config = self.config.clone();
 
@@ -2617,15 +2629,29 @@ impl GoogleAdsMcp {
     /// Check if write operations are allowed. Returns error JSON if read-only mode is active.
     fn check_write_allowed(&self) -> Option<String> {
         if self.config.read_only {
-            Some(
+            return Some(
                 serde_json::json!({
                     "error": "Write operations are disabled (GOOGLE_ADS_READ_ONLY=true)"
                 })
                 .to_string(),
-            )
-        } else {
-            None
+            );
         }
+        let missing = missing_caller_identity(&self.config);
+        if missing.is_empty() {
+            return None;
+        }
+        Some(
+            serde_json::json!({
+                "error": format!(
+                    "Write tools called over HTTP run only under the caller's identity: \
+                     missing {}. The server never runs a write under its own credentials.",
+                    missing.join(", ")
+                ),
+                "error_code": "CALLER_IDENTITY_REQUIRED",
+                "missing_headers": missing,
+            })
+            .to_string(),
+        )
     }
 
     /// Resolve the composite ad resource id `{ad_group_id}~{ad_id}` from a
@@ -2636,24 +2662,26 @@ impl GoogleAdsMcp {
     /// `customers/{cid}/adGroupAds/{ad_id}` alone fails with BAD_RESOURCE_ID.
     /// This helper runs a single GAQL query to retrieve the owning ad_group
     /// for the given ad, then assembles the composite id.
-    async fn resolve_ad_composite_id(&self, cid: &str, ad_id: &str) -> Result<String, String> {
+    async fn resolve_ad_composite_id(&self, cid: &str, ad_id: &str) -> error::Result<String> {
         if ad_id.contains('~') {
             return Ok(ad_id.to_string());
         }
-        let client = GoogleAdsClient::new(&self.config).map_err(|e| e.to_string())?;
+        // Errors stay typed: a Google error keeps its code and `error_type`
+        // (e.g. AUTHENTICATION for a rejected caller token) through
+        // `error_response`.
+        let client = GoogleAdsClient::new(&self.config)?;
         let query = format!(
             "SELECT ad_group.id FROM ad_group_ad WHERE ad_group_ad.ad.id = {}",
             ad_id
         );
-        let result = tools::reporting::run_gaql(&client, cid, &query, "json")
-            .await
-            .map_err(|e| e.to_string())?;
-        let parsed: serde_json::Value =
-            serde_json::from_str(&result).map_err(|e| format!("invalid GAQL JSON: {e}"))?;
+        let result = tools::reporting::run_gaql(&client, cid, &query, "json").await?;
+        let parsed: serde_json::Value = serde_json::from_str(&result)?;
         let ag_id = parsed["results"][0]["adGroup"]["id"]
             .as_str()
             .ok_or_else(|| {
-                format!("no ad_group found for ad_id={ad_id} (does the ad exist in this customer?)")
+                error::McpGoogleAdsError::Validation(format!(
+                    "no ad_group found for ad_id={ad_id} (does the ad exist in this customer?)"
+                ))
             })?;
         Ok(format!("{}~{}", ag_id, ad_id))
     }
@@ -2665,7 +2693,7 @@ impl GoogleAdsMcp {
         cid: &str,
         entity_type: &str,
         entity_id: &str,
-    ) -> Result<String, String> {
+    ) -> error::Result<String> {
         if entity_type == "ad" {
             self.resolve_ad_composite_id(cid, entity_id).await
         } else {
@@ -2681,7 +2709,7 @@ impl GoogleAdsMcp {
     {
         let client = match GoogleAdsClient::new(&self.config) {
             Ok(c) => c,
-            Err(e) => return format!("{{\"error\": \"{}\"}}", e),
+            Err(e) => return error_response(&e).to_string(),
         };
 
         match f(client).await {
@@ -2691,8 +2719,115 @@ impl GoogleAdsMcp {
     }
 }
 
+/// The headers a write tool needs and the request did not carry: over HTTP,
+/// the caller's access token and its ADK user and session IDs. Empty on stdio.
+fn missing_caller_identity(config: &Config) -> Vec<&'static str> {
+    if !config.caller.identity_required_for_writes {
+        return Vec::new();
+    }
+    let mut missing = Vec::new();
+    if config.google.access_token.is_none() {
+        missing.push("X-Google-Ads-Access-Token");
+    }
+    if config.caller.adk.user_id.is_none() {
+        missing.push("X-Adk-User-Id");
+    }
+    if config.caller.adk.session_id.is_none() {
+        missing.push("X-Adk-Session-Id");
+    }
+    missing
+}
+
+/// Flag a failed tool call as an error at the MCP level (`isError: true`).
+///
+/// Tools answer in text, and a failure is a JSON object with a top-level
+/// `error` key (`error_response`, `McpGoogleAdsError::to_json`, the read-only
+/// gate). Without this, a failure reached the client as a successful result
+/// it had to parse to notice. The content is unchanged: `error`,
+/// `error_type`, `error_code`, `api_errors` and hints are all still there.
+fn mark_tool_error(response: rmcp::model::CallToolResponse) -> rmcp::model::CallToolResponse {
+    match response {
+        rmcp::model::CallToolResponse::Complete(mut result) => {
+            // The router sets `isError: false` on every result built from a
+            // tool's text, so it is overridden here, never only filled in.
+            if result
+                .content
+                .iter()
+                .filter_map(|block| block.as_text())
+                .any(|text| is_error_payload(&text.text))
+            {
+                result.is_error = Some(true);
+            }
+            rmcp::model::CallToolResponse::Complete(result)
+        }
+        other => other,
+    }
+}
+
+/// Whether a tool's text answer is an error payload: a JSON object whose
+/// `error` key is set.
+fn is_error_payload(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| value.get("error").cloned())
+        .is_some_and(|error| !error.is_null())
+}
+
 #[rmcp::tool_handler(router = self.tool_router)]
 impl rmcp::ServerHandler for GoogleAdsMcp {
+    /// Runs the tool with the caller of the request.
+    ///
+    /// Over HTTP, `http_auth::extract_google_ads_auth` leaves in the HTTP
+    /// request's extensions the caller's Google Ads identity
+    /// ([`config::GoogleAdsAuthOverride`], when it sent a token) and its ADK
+    /// user and session ([`config::AdkContext`]); `rmcp` hands them over here.
+    /// The tool then runs on a copy of this server whose config carries them,
+    /// so every client it builds uses the caller's token and login customer
+    /// ID, and its write tools require that identity
+    /// (`check_write_allowed`). On stdio the configured identity applies.
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let scoped_config = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .map(|parts| {
+                let mut request_config =
+                    match parts.extensions.get::<config::GoogleAdsAuthOverride>() {
+                        Some(auth) => self.config.with_auth_override(auth),
+                        None => self.config.clone(),
+                    };
+                request_config.caller = config::CallerContext {
+                    identity_required_for_writes: true,
+                    adk: parts
+                        .extensions
+                        .get::<config::AdkContext>()
+                        .cloned()
+                        .unwrap_or_default(),
+                };
+                request_config
+            });
+
+        let response = match scoped_config {
+            Some(config) => {
+                let scoped = Self {
+                    config,
+                    tool_router: self.tool_router.clone(),
+                };
+                let tcc =
+                    rmcp::handler::server::tool::ToolCallContext::new(&scoped, request, context);
+                self.tool_router.call(tcc).await
+            }
+            None => {
+                let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+                self.tool_router.call(tcc).await
+            }
+        }?;
+        Ok(mark_tool_error(response))
+    }
+
     fn get_info(&self) -> rmcp::model::ServerInfo {
         rmcp::model::ServerInfo::new(
             rmcp::model::ServerCapabilities::builder()
@@ -2752,5 +2887,42 @@ mod tests {
             "Expected at least 37 tools, got {}. Some tools may be missing from the router.",
             tools.len()
         );
+    }
+
+    #[test]
+    fn writes_over_stdio_need_no_caller_identity() {
+        assert!(missing_caller_identity(&Config::default()).is_empty());
+    }
+
+    #[test]
+    fn writes_over_http_need_the_token_and_both_adk_ids() {
+        let mut config = Config::default();
+        config.caller.identity_required_for_writes = true;
+        assert_eq!(
+            missing_caller_identity(&config),
+            vec![
+                "X-Google-Ads-Access-Token",
+                "X-Adk-User-Id",
+                "X-Adk-Session-Id"
+            ]
+        );
+
+        config.google.access_token = Some(config::AccessToken::new("ya29.caller"));
+        config.caller.adk = config::AdkContext {
+            user_id: Some("user".to_string()),
+            session_id: Some("session".to_string()),
+        };
+        assert!(missing_caller_identity(&config).is_empty());
+    }
+
+    #[test]
+    fn error_payloads_are_recognized() {
+        assert!(is_error_payload(r#"{"error": "Validation error: x"}"#));
+        assert!(is_error_payload(
+            r#"{"error": "Google Ads API error", "error_type": "ACCESS"}"#
+        ));
+        assert!(!is_error_payload(r#"{"results": []}"#));
+        assert!(!is_error_payload(r#"{"error": null}"#));
+        assert!(!is_error_payload("MCP Google Ads Server: OK"));
     }
 }

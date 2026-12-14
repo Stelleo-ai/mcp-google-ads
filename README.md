@@ -144,7 +144,7 @@ All configuration is via environment variables. No config files.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `GOOGLE_ADS_DEVELOPER_TOKEN` | *required* | Google Ads API developer token |
-| `GOOGLE_ADS_CUSTOMER_ID` | *required* | Target account ID (e.g. `123-456-7890`) |
+| `GOOGLE_ADS_CUSTOMER_ID` | | Default account ID (e.g. `123-456-7890`) for tools called without `customer_id`. Unset, every tool needs an explicit `customer_id` |
 | `GOOGLE_ADS_CREDENTIALS_PATH` | `~/.mcp-google-ads/credentials.json` | OAuth2 credentials JSON |
 | `GOOGLE_ADS_TOKEN_PATH` | `~/.mcp-google-ads/token.json` | Refresh token JSON |
 | `GOOGLE_ADS_LOGIN_CUSTOMER_ID` | | MCC manager account ID (optional) |
@@ -195,6 +195,41 @@ Clients then send it on every request:
 ```bash
 curl -H "X-API-Key: $GOOGLE_ADS_MCP_API_KEY" http://localhost:8080/mcp ...
 ```
+
+#### Per-request Google Ads identity
+
+On the HTTP transport, a caller can run its requests under its own Google Ads identity instead of the server's credentials:
+
+| Header | Effect |
+|---|---|
+| `X-Google-Ads-Access-Token` | OAuth2 access token sent to Google as the bearer, in place of the one obtained from `GOOGLE_ADS_CREDENTIALS_PATH`. Its presence turns the override on. |
+| `X-Google-Ads-Login-Customer-Id` | Optional, only with `X-Google-Ads-Access-Token`: manager (MCC) account the token goes through, 10 digits (`123-456-7890` accepted). When absent, no `login-customer-id` is sent at all: `GOOGLE_ADS_LOGIN_CUSTOMER_ID` belongs to the server's credentials and is not reused. |
+
+```bash
+curl -H "X-API-Key: $GOOGLE_ADS_MCP_API_KEY" \
+     -H "X-Google-Ads-Access-Token: $ACCESS_TOKEN" \
+     -H "X-Google-Ads-Login-Customer-Id: 123-456-7890" \
+     http://localhost:8080/mcp ...
+```
+
+| `X-Adk-User-Id` | ID of the ADK user behind the request (at most 256 characters). Recorded in the audit log. |
+| `X-Adk-Session-Id` | ID of the ADK session behind the request (at most 256 characters). Recorded in the audit log. |
+
+**Write tools require the caller's identity.** Over HTTP, every write tool (drafts and `confirm_and_apply` alike) needs `X-Google-Ads-Access-Token`, `X-Adk-User-Id` and `X-Adk-Session-Id`. Without them it answers an error with `error_code: "CALLER_IDENTITY_REQUIRED"` and the `missing_headers`, before any call to Google: a write never runs under the server's own credentials. Read tools still run under the server's identity when no token is sent. A plan runs under the identity of the request that calls `confirm_and_apply`, not of the one that drafted it, and the audit log records that request's `adk_user_id`, `adk_session_id` and `login_customer_id` (never the token).
+
+The server answers `400` without calling Google when `X-Google-Ads-Login-Customer-Id` comes without `X-Google-Ads-Access-Token`, or when any of these headers is empty, repeated or malformed: a blank token is never taken as "use the server's credentials". The developer token stays the server's (`GOOGLE_ADS_DEVELOPER_TOKEN`); `X-API-Key` still authenticates the caller to the server itself. The token is used as is and not refreshed: the caller sends a valid one. These headers have no equivalent on stdio.
+
+#### Credential and access errors
+
+A tool error about Google Ads credentials or account access carries an `error_type`, so the caller can react without parsing messages:
+
+| `error_type` | Meaning | Typical Google answer |
+|---|---|---|
+| `AUTHENTICATION` | Google rejected the caller's `X-Google-Ads-Access-Token` (expired, revoked, invalid): obtain a new token, e.g. have the user reconnect | 401 `UNAUTHENTICATED` |
+| `ACCESS` | The credentials are valid but cannot reach this account: login customer ID missing or not above the account, rights withdrawn. Never retried with other credentials | 403 `PERMISSION_DENIED` (`USER_PERMISSION_DENIED`, …) |
+| `SERVER` | The server's own setup is at fault: its credentials file, a 401 on its own token, its developer token or Cloud project. Reconnecting the user does not help | `DEVELOPER_TOKEN_*`, `PROJECT_DISABLED`, or no call at all |
+
+Other errors (invalid argument, policy, safety guards…) carry no `error_type`. Every failed tool call is flagged `isError: true` in its MCP result, and its content is a JSON object with `error` and, when they apply, `error_type`, `error_code` and `api_errors`.
 
 Put a reverse proxy in front for TLS before exposing this beyond localhost or a private network.
 
